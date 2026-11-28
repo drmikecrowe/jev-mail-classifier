@@ -125,6 +125,25 @@ class GraphMailbox:
                 rows.append((item["id"], self._email(item).sender, marker in (item.get("categories") or [])))
         return rows
 
+    def folder_unread(self, folder: str, min_unread: int) -> list[tuple[int | str, str, bool]]:
+        """(id, From, unread) for every message in the top-level `folder`, newest first, for `clean --flood`."""
+        escaped = folder.replace("'", "''")
+        found = self._request("GET", "/me/mailFolders", params={"$filter": f"displayName eq '{escaped}'"}).get("value")
+        if not found:
+            return []
+        params: dict | None = {"$select": "id,from,isRead", "$orderby": "receivedDateTime desc", "$top": str(PAGE_SIZE)}
+        url: str | None = f"/me/mailFolders/{found[0]['id']}/messages"
+        rows: list[tuple[int | str, str, bool]] = []
+        while url:
+            page = self._request("GET", url, params=params)
+            url, params = page.get("@odata.nextLink"), None
+            for item in page.get("value", []):
+                rows.append((item["id"], self._email(item).sender, not item.get("isRead", False)))
+        return rows
+
+    def add_label(self, folder: str, uid: int | str, marker: str) -> None:
+        self.add_tag(uid, marker)
+
     def trash(self, folder: str, uids: list[int | str]) -> None:
         for uid in uids:
             # A well-known folder name is a valid destinationId.

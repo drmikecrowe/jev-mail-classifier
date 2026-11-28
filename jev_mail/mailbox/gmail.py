@@ -3,6 +3,7 @@ from __future__ import annotations
 import base64
 import email
 import os
+from collections import Counter
 from email.utils import parseaddr
 from pathlib import Path
 
@@ -110,6 +111,29 @@ class GmailMailbox:
         got = _execute(self._messages().get(userId="me", id=uid, format="metadata", metadataHeaders=["From"]))
         headers = {h["name"].lower(): h["value"] for h in got.get("payload", {}).get("headers", [])}
         return headers.get("from", ""), got.get("labelIds", [])
+
+    def folder_unread(self, folder: str, min_unread: int) -> list[tuple[int | str, str, bool]]:
+        """(id, From, unread) for `clean --flood`, newest first per sender: each message under the `folder` label
+        from a sender with more than `min_unread` unread messages there. Other senders are left out."""
+        if folder not in self._labels:
+            return []
+        folder_id = self._labels[folder]
+        # One get per message is slow, so read only the unread messages, then search the folder by sender.
+        counts = Counter(
+            parseaddr(self._from(uid)[0])[1].lower() for uid in self._list_ids(None, labelIds=[folder_id, "UNREAD"])
+        )
+        rows: list[tuple[int | str, str, bool]] = []
+        seen: set[str] = set()
+        for address in sorted(a for a, n in counts.items() if a and n > min_unread):
+            for uid in self._list_ids(None, labelIds=[folder_id], q=f"from:{address}"):
+                if uid not in seen:
+                    seen.add(uid)
+                    sender, label_ids = self._from(uid)
+                    rows.append((uid, sender, "UNREAD" in label_ids))
+        return rows
+
+    def add_label(self, folder: str, uid: int | str, marker: str) -> None:
+        self.add_tag(uid, marker)
 
     def trash(self, folder: str, uids: list[int | str]) -> None:
         for uid in uids:

@@ -27,6 +27,8 @@ from jev_mail.state import State
 UNSUBSCRIBE_REQUEST = "Unsubscribe"
 UNSUBSCRIBED_MARKER = "Unsubscribed"
 MANUAL_MARKER = "Manual-Unsubscribe"
+# `clean --flood` acts on a sender with more than this many unread emails in BULK.
+FLOOD_UNREAD = 5
 
 
 def _paths(args: argparse.Namespace) -> tuple[Path, Path]:
@@ -290,6 +292,10 @@ def cmd_clean(args: argparse.Namespace) -> int:
         bulk_folder = account.folder_prefix + folder
         try:
             with _open_mailbox(account, config_path.parent) as mailbox:
+                if args.flood:
+                    senders, trashed = _flood(mailbox, bulk_folder, args.dry_run)
+                    print(f"[flood] {account.host}/{account.username}: {senders} senders, {trashed} emails")
+                    continue
                 mail = mailbox.folder_mail(bulk_folder, UNSUBSCRIBED_MARKER)
                 marked = {tier0.sender_address(sender) for _, sender, is_marked in mail if is_marked} - {""}
                 doomed = [(uid, tier0.sender_address(sender)) for uid, sender, _ in mail if tier0.sender_address(sender) in marked]
@@ -304,6 +310,30 @@ def cmd_clean(args: argparse.Namespace) -> int:
             continue
         print(f"[clean] {account.host}/{account.username}: {len(marked)} senders, {len(doomed)} emails")
     return 1 if failed else 0
+
+
+def _flood(mailbox: MailBackend, bulk_folder: str, dry_run: bool) -> tuple[int, int]:
+    """For each sender with more than FLOOD_UNREAD unread emails in `bulk_folder`, labels the newest
+    UNSUBSCRIBE_REQUEST and trashes the rest of that sender's mail there. Returns (senders, emails trashed)."""
+    by_sender: dict[str, list[tuple[int | str, bool]]] = {}
+    for uid, sender, unread in mailbox.folder_unread(bulk_folder, FLOOD_UNREAD):
+        by_sender.setdefault(tier0.sender_address(sender), []).append((uid, unread))
+    by_sender.pop("", None)
+    flooded = {a: rows for a, rows in by_sender.items() if sum(unread for _, unread in rows) > FLOOD_UNREAD}
+    trashed = 0
+    for address in sorted(flooded):
+        (newest, _), *rest = flooded[address]
+        unread = sum(u for _, u in flooded[address])
+        print(
+            f"[{'dry-run' if dry_run else 'flood'}] {address}: {unread} unread; newest -> {UNSUBSCRIBE_REQUEST}, "
+            f"{len(rest)} emails in {bulk_folder} -> Trash"
+        )
+        trashed += len(rest)
+        if not dry_run:
+            mailbox.add_label(bulk_folder, newest, UNSUBSCRIBE_REQUEST)
+            if rest:
+                mailbox.trash(bulk_folder, [uid for uid, _ in rest])
+    return len(flooded), trashed
 
 
 def cmd_unsubscribe(args: argparse.Namespace) -> int:
@@ -392,6 +422,12 @@ def build_parser() -> argparse.ArgumentParser:
         "clean", help=f"trash BULK mail from every sender you marked with the {UNSUBSCRIBED_MARKER!r} label"
     )
     clean_parser.add_argument("--dry-run", action="store_true", help="list what would be trashed, without moving anything")
+    clean_parser.add_argument(
+        "--flood",
+        action="store_true",
+        help=f"instead, for each sender with over {FLOOD_UNREAD} unread BULK emails, label the newest "
+        f"{UNSUBSCRIBE_REQUEST!r} and trash the rest of that sender's BULK mail",
+    )
 
     unsubscribe_parser = subparsers.add_parser(
         "unsubscribe",

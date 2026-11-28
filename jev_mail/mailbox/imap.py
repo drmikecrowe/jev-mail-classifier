@@ -106,6 +106,30 @@ class Mailbox:
             for uid, msg in self._headers("FROM MESSAGE-ID")
         ]
 
+    def folder_unread(self, folder: str, min_unread: int) -> list[tuple[int | str, str, bool]]:
+        """(uid, From, unread) for every message in `folder`, newest first, for `clean --flood`."""
+        if folder not in (name for _, _, name in self._server.list_folders()):
+            return []
+        self._server.select_folder(folder)
+        uids = self._server.search(["ALL"])
+        rows = []
+        for start in range(0, len(uids), 500):
+            response = self._server.fetch(uids[start : start + 500], ["FLAGS", "INTERNALDATE", "BODY.PEEK[HEADER.FIELDS (FROM)]"])
+            for uid, data in response.items():
+                header = next(value for key, value in data.items() if key.startswith(b"BODY["))
+                unread = b"\\Seen" not in data[b"FLAGS"]
+                rows.append((data[b"INTERNALDATE"], uid, _decode_header(email.message_from_bytes(header), "From"), unread))
+        rows.sort(key=lambda row: row[0], reverse=True)
+        return [(uid, sender, unread) for _, uid, sender, unread in rows]
+
+    def add_label(self, folder: str, uid: int | str, marker: str) -> None:
+        """Copies `uid` from `folder` into Labels/<marker>, which gives it that Proton label and leaves it in `folder`."""
+        target = f"Labels/{marker}"
+        if target not in (name for _, _, name in self._server.list_folders()):
+            self._server.create_folder(target)
+        self._server.select_folder(folder)
+        self._server.copy([uid], target)
+
     def trash(self, folder: str, uids: list[int | str]) -> None:
         self._server.select_folder(folder)
         self._server.move(uids, self._server.find_special_folder(TRASH) or "Trash")
